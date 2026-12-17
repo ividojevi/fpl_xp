@@ -1,0 +1,31 @@
+name: FPL xP
+
+on:
+  schedule:
+    - cron: "37 5 * * *"     # svaki dan u 05:37 UTC (06:37 po našem vremenu zimi)
+    - cron: "37 16 * * *"    # i u 16:37 UTC, da uhvati vijesti s press konferencija
+  workflow_dispatch:          # gumb "Run workflow" za ručno pokretanje
+
+permissions:
+  contents: write
+
+jobs:
+  izracun:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Izračunaj xP
+        run: python fpl_xp.py
+
+      - name: Spremi rezultate
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add docs
+          git diff --cached --quiet || git commit -m "Ažurirani xP $(date -u +%F)"
+          git push
