@@ -48,6 +48,12 @@ BACKTEST_OD_KOLA = 4     # backtest počinje od ovog kola (prije toga premalo po
 
 IZLAZNA_MAPA = "docs"    # GitHub Pages objavljuje baš ovu mapu
 
+# --- Moja momčad ---
+MOJ_FPL_ID = 2814714     # tvoj FPL ID
+BESPLATNI_TRANSFERI = None  # None = program sam procijeni; ili upiši broj ako griješi
+TEZINE_KOLA = [1.0, 0.85, 0.7, 0.6, 0.5]  # koliko vrijedi svako sljedeće kolo pri transferima
+CIJENA_HITA = 4          # -4 boda za svaki transfer preko besplatnih
+
 # FPL pravila bodovanja (provjeri na početku sezone jesu li se promijenila!)
 POZICIJE = {1: "GK", 2: "DEF", 3: "MID", 4: "FWD"}
 BODOVI_GOL = {1: 10, 2: 6, 3: 5, 4: 4}
@@ -568,7 +574,203 @@ def usporedba_uzivo(osnovno, povijesti):
 
 
 # =====================================================================
-# 8. SPREMANJE (CSV + HTML)
+# 8. MOJA MOMČAD (postava, kapetan, transferi)
+# =====================================================================
+
+def najbolja_postava(igraci_xp):
+    """
+    igraci_xp: lista (id, pozicija, xp). Vrati (prvih 11, klupa) po FPL pravilima:
+    1 GK, 3-5 DEF, 2-5 MID, 1-3 FWD.
+    """
+    po_poz = defaultdict(list)
+    for x in igraci_xp:
+        po_poz[x[1]].append(x)
+    for p in po_poz.values():
+        p.sort(key=lambda x: x[2], reverse=True)
+    najmanje = {1: 1, 2: 3, 3: 2, 4: 1}
+    najvise = {1: 1, 2: 5, 3: 5, 4: 3}
+    prvih = []
+    for poz, n in najmanje.items():
+        prvih += po_poz[poz][:n]
+    ostali = sorted((x for poz in (2, 3, 4) for x in po_poz[poz][najmanje[poz]:]),
+                    key=lambda x: x[2], reverse=True)
+    broj_poz = {poz: min(len(po_poz[poz]), najmanje[poz]) for poz in najmanje}
+    for x in ostali:
+        if len(prvih) == 11:
+            break
+        if broj_poz[x[1]] < najvise[x[1]]:
+            prvih.append(x)
+            broj_poz[x[1]] += 1
+    u_postavi = {x[0] for x in prvih}
+    klupa = [x for x in igraci_xp if x[0] not in u_postavi]
+    # klupa: rezervni golman prvi, zatim ostali po xP
+    klupa.sort(key=lambda x: (x[1] != 1, -x[2]))
+    return prvih, klupa
+
+
+def vrijednost_momcadi(ids, pozicija, xp, tezine):
+    """Ponderirani zbroj bodova najbolje postave + kapetan kroz sljedeća kola."""
+    ukupno = 0.0
+    for k, w in enumerate(tezine):
+        prvih, klupa = najbolja_postava([(i, pozicija[i], xp[i][k]) for i in ids])
+        bodovi = sum(x[2] for x in prvih) + max(x[2] for x in prvih)  # kapetan ×2
+        bodovi += 0.1 * sum(x[2] for x in klupa if x[1] != 1)        # mala vrijednost klupe
+        ukupno += w * bodovi
+    return ukupno
+
+
+def procjena_besplatnih(povijest_mene, pocetno_kolo):
+    """
+    Gruba procjena besplatnih transfera za sljedeće kolo:
+    +1 svako kolo (najviše 5), wildcard i free hit ne troše spremljene transfere.
+    """
+    cipovi = {c["event"]: c["name"] for c in povijest_mene.get("chips", [])}
+    ft = 1
+    for red in sorted(povijest_mene.get("current", []), key=lambda r: r["event"]):
+        g = red["event"]
+        if g <= pocetno_kolo:
+            continue
+        if cipovi.get(g) not in ("wildcard", "freehit"):
+            ft = max(ft - red.get("event_transfers", 0), 0)
+            ft = min(ft + 1, 5)
+    return ft
+
+
+def moja_momcad(osnovno, povijesti, rezultati, kola):
+    tren = next((e for e in osnovno["events"] if e.get("is_current")), None)
+    if not tren:
+        return None
+    ja = dohvati(f"entry/{MOJ_FPL_ID}/")
+    povijest_mene = dohvati(f"entry/{MOJ_FPL_ID}/history/")
+    transferi = dohvati(f"entry/{MOJ_FPL_ID}/transfers/")
+    cipovi = {c["event"]: c["name"] for c in povijest_mene.get("chips", [])}
+
+    # Ako je u zadnjem kolu bio free hit, prava momčad je ona iz kola prije
+    kolo_tima = tren["id"]
+    if cipovi.get(kolo_tima) == "freehit" and kolo_tima > 1:
+        kolo_tima -= 1
+    odabir = dohvati(f"entry/{MOJ_FPL_ID}/event/{tren['id']}/picks/")
+    banka = odabir["entry_history"]["bank"] / 10
+    if kolo_tima != tren["id"]:
+        odabir = dohvati(f"entry/{MOJ_FPL_ID}/event/{kolo_tima}/picks/")
+    moji = [p["element"] for p in odabir["picks"]]
+
+    elementi = {e["id"]: e for e in osnovno["elements"]}
+    timovi = {t["id"]: t["short_name"] for t in osnovno["teams"]}
+    pozicija = {i: e["element_type"] for i, e in elementi.items()}
+    K = len(kola)
+    tezine = TEZINE_KOLA[:K]
+    xp = defaultdict(lambda: [0.0] * K)
+    for r in rezultati:
+        xp[r["id"]] = r["kola"]
+
+    # --- prodajne cijene: kupovna + pola porasta (zaokruženo dolje) ---
+    kupovna = {}
+    for t in sorted(transferi, key=lambda t: t.get("time") or ""):
+        if cipovi.get(t["event"]) == "freehit":
+            continue
+        kupovna[t["element_in"]] = t["element_in_cost"]
+    pocetak = ja.get("started_event") or 1
+    for i in moji:
+        if i not in kupovna:
+            red = [r for r in povijesti.get(i, []) if r.get("round") == pocetak]
+            kupovna[i] = red[0]["value"] if red and red[0].get("value") else elementi[i]["now_cost"]
+
+    def prodajna(i):
+        sada, kup = elementi[i]["now_cost"], kupovna.get(i, elementi[i]["now_cost"])
+        return (kup + (sada - kup) // 2 if sada > kup else sada) / 10
+
+    ft = BESPLATNI_TRANSFERI if BESPLATNI_TRANSFERI is not None else procjena_besplatnih(povijest_mene, pocetak)
+
+    # --- postava i kapetan za sljedeće kolo ---
+    prvih, klupa = najbolja_postava([(i, pozicija[i], xp[i][0]) for i in moji])
+    redoslijed = sorted(prvih, key=lambda x: (x[1], -x[2]))
+    kap = sorted(prvih, key=lambda x: x[2], reverse=True)
+
+    def opis(i):
+        e = elementi[i]
+        return {"ime": e["web_name"], "tim": timovi[e["team"]], "poz": POZICIJE[e["element_type"]],
+                "cijena": e["now_cost"] / 10, "prodajna": prodajna(i),
+                "xp1": round(xp[i][0], 2), "xp5": round(sum(xp[i]), 2),
+                "vijesti": e.get("news") or ""}
+
+    # --- pretraga transfera ---
+    pocetna = vrijednost_momcadi(moji, pozicija, xp, tezine)
+    klub = defaultdict(int)
+    for i in moji:
+        klub[elementi[i]["team"]] += 1
+    tezinski = {i: sum(w * v for w, v in zip(tezine, xp[i])) for i in xp}
+    kandidati = {}
+    for poz in POZICIJE:
+        svi = [i for i in xp if pozicija.get(i) == poz and i not in moji
+               and elementi[i].get("status") != "u"]
+        kandidati[poz] = sorted(svi, key=lambda i: tezinski[i], reverse=True)[:40]
+
+    def provjeri(van, unutra):
+        novac = banka + sum(prodajna(i) for i in van) - sum(elementi[i]["now_cost"] / 10 for i in unutra)
+        if novac < -1e-9:
+            return None
+        k = dict(klub)
+        for i in van:
+            k[elementi[i]["team"]] -= 1
+        for i in unutra:
+            k[elementi[i]["team"]] = k.get(elementi[i]["team"], 0) + 1
+            if k[elementi[i]["team"]] > 3:
+                return None
+        nova = [i for i in moji if i not in van] + list(unutra)
+        dobitak = vrijednost_momcadi(nova, pozicija, xp, tezine) - pocetna
+        hit = max(0, len(van) - ft) * CIJENA_HITA
+        return {"van": [elementi[i]["web_name"] for i in van],
+                "unutra": [f"{elementi[i]['web_name']} ({timovi[elementi[i]['team']]})" for i in unutra],
+                "dobitak": round(dobitak, 2), "hit": hit, "neto": round(dobitak - hit, 2),
+                "novac": round(novac, 1)}
+
+    jedan = []
+    for o in moji:
+        for u in kandidati[pozicija[o]]:
+            r = provjeri([o], [u])
+            if r:
+                jedan.append(r)
+    jedan.sort(key=lambda r: r["neto"], reverse=True)
+
+    dva = []
+    for a in range(len(moji)):
+        for b in range(a + 1, len(moji)):
+            o1, o2 = moji[a], moji[b]
+            for u1 in kandidati[pozicija[o1]][:20]:
+                for u2 in kandidati[pozicija[o2]][:20]:
+                    if u1 == u2:
+                        continue
+                    r = provjeri([o1, o2], [u1, u2])
+                    if r:
+                        dva.append(r)
+    dva.sort(key=lambda r: r["neto"], reverse=True)
+    vidjeno, dva_jedinstveni = set(), []
+    for r in dva:
+        kljuc = (tuple(sorted(r["van"])), tuple(sorted(r["unutra"])))
+        if kljuc not in vidjeno:
+            vidjeno.add(kljuc)
+            dva_jedinstveni.append(r)
+
+    return {
+        "ime_tima": ja.get("name", ""),
+        "kolo": kola[0],
+        "kolo_tima": kolo_tima,
+        "banka": banka,
+        "ft": ft,
+        "ft_rucno": BESPLATNI_TRANSFERI is not None,
+        "postava": [opis(x[0]) for x in redoslijed],
+        "klupa": [opis(x[0]) for x in klupa],
+        "kapetan": elementi[kap[0][0]]["web_name"],
+        "vice": elementi[kap[1][0]]["web_name"],
+        "xp_postave": round(sum(x[2] for x in prvih) + kap[0][2], 2),
+        "jedan": jedan[:6],
+        "dva": dva_jedinstveni[:6],
+    }
+
+
+# =====================================================================
+# 9. SPREMANJE (CSV + HTML)
 # =====================================================================
 
 def spremi_csv(rezultati, kola, putanja):
@@ -585,10 +787,10 @@ def spremi_csv(rezultati, kola, putanja):
                        + [r["razrada"].get(k, 0) for k in razrada_kljucevi])
 
 
-def spremi_html(rezultati, kola, jacina, bt, uzivo, putanja):
+def spremi_html(rezultati, kola, jacina, bt, uzivo, moj, putanja):
     vrijeme = datetime.now(timezone.utc).strftime("%d.%m.%Y. %H:%M UTC")
     podaci = json.dumps({"igraci": rezultati, "kola": kola, "jacina": jacina,
-                         "backtest": bt, "uzivo": uzivo}, ensure_ascii=False)
+                         "backtest": bt, "uzivo": uzivo, "moj": moj}, ensure_ascii=False)
     sablona = HTML_SABLONA.replace("__PODACI__", podaci.replace("</", "<\\/"))
     sablona = sablona.replace("__VRIJEME__", html.escape(vrijeme))
     with open(putanja, "w", encoding="utf-8") as f:
@@ -624,9 +826,21 @@ HTML_SABLONA = r"""<!DOCTYPE html>
   .naj { color:var(--hi); font-weight:700; }
   details summary { cursor:pointer; color:var(--mut); font-size:12px; margin-top:8px; }
   .obj { font-size:12px; color:var(--mut); margin:8px 0 0; }
+  .moj { margin-top:16px; padding:14px 16px; }
+  .moj h2 { font-size:16px; margin:0 0 4px; }
+  .moj h3 { font-size:13px; margin:14px 0 6px; }
+  .info { display:flex; flex-wrap:wrap; gap:16px; margin:8px 0; font-size:13px; }
+  .info b { color:var(--hi); }
+  .dvoj { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  @media (max-width:800px) { .dvoj { grid-template-columns:1fr; } }
+  .moj table th { position:static; cursor:default; }
+  .pl { color:var(--hi); font-weight:700; } .mi { color:var(--lo); }
+  .oz { display:inline-block; font-size:10px; padding:1px 5px; border-radius:4px; background:var(--acc); color:var(--bg); margin-left:4px; }
 </style></head><body><div class="w">
 <h1>FPL očekivani bodovi</h1>
 <div class="mut">Ažurirano: __VRIJEME__ · model: minute × xG/xA × jačina protivnika + CS + obrambeni doprinosi</div>
+
+<div id="moj"></div>
 
 <div class="grid" style="margin-top:16px">
   <div class="card box"><h2 id="kapNaslov">Kandidati za kapetana</h2><div id="kap"></div></div>
@@ -695,6 +909,35 @@ $("kap").innerHTML = [...D.igraci].sort((a,b)=>b.kola[0]-a.kola[0]).slice(0,8)
   .map(x => `<div class="kap"><span>${esc(x.ime)} <span class="mut">${x.tim} · ${esc(x.protivnici[0])}</span></span><b>${x.kola[0].toFixed(2)}</b></div>`).join("");
 $("jac").innerHTML = D.jacina.map(t => `<div class="kap"><span>${t.tim}</span><span>${t.napad.toFixed(2)} / ${t.obrana.toFixed(2)}</span></div>`).join("");
 
+// ---------- moja momčad ----------
+(function () {
+  const M = D.moj; if (!M) return;
+  if (M.greska) { $("moj").innerHTML = `<div class="card moj"><h2>Moja momčad</h2><p class="ozl">Ne mogu dohvatiti tvoju momčad: ${esc(M.greska)}</p></div>`; return; }
+  const red = (x, oznaka) => `<tr><td class="l">${esc(x.ime)}${oznaka||""}${x.vijesti?`<small class="ozl">${esc(x.vijesti)}</small>`:""}</td>
+    <td class="l">${x.tim}</td><td class="l">${x.poz}</td><td>${x.prodajna.toFixed(1)}</td><td>${x.xp1.toFixed(2)}</td><td>${x.xp5.toFixed(2)}</td></tr>`;
+  const zag = `<tr><th class="l">Igrač</th><th class="l">Tim</th><th class="l">Poz</th><th>Prodajna £</th><th>GW${M.kolo}</th><th>5 kola</th></tr>`;
+  const ozn = x => x.ime===M.kapetan ? '<span class="oz">C</span>' : x.ime===M.vice ? '<span class="oz">V</span>' : "";
+  const trans = (lista) => lista.length ? `<table><tr><th class="l">Van</th><th class="l">Unutra</th><th>Dobitak</th><th>Hit</th><th>Neto</th><th>Ostaje £</th></tr>` +
+    lista.map(t => `<tr><td class="l">${t.van.map(esc).join("<br>")}</td><td class="l">${t.unutra.map(esc).join("<br>")}</td>
+      <td>${t.dobitak.toFixed(2)}</td><td class="${t.hit?'mi':''}">${t.hit?'-'+t.hit:'0'}</td>
+      <td class="${t.neto>0?'pl':'mi'}">${t.neto>0?'+':''}${t.neto.toFixed(2)}</td><td>${t.novac.toFixed(1)}</td></tr>`).join("") + `</table>`
+    : `<p class="mut">Nema mogućih transfera u budžetu.</p>`;
+  $("moj").innerHTML = `<div class="card moj">
+    <h2>Moja momčad${M.ime_tima ? " · " + esc(M.ime_tima) : ""}</h2>
+    <div class="info"><span>Kapetan: <b>${esc(M.kapetan)}</b></span><span>Vice: <b>${esc(M.vice)}</b></span>
+      <span>Očekivano GW${M.kolo} (s kapetanom): <b>${M.xp_postave.toFixed(1)}</b></span>
+      <span>Banka: <b>£${M.banka.toFixed(1)}</b></span>
+      <span>Besplatni transferi: <b>${M.ft}</b>${M.ft_rucno ? "" : ' <span class="mut">(procjena)</span>'}</span></div>
+    <div class="dvoj">
+      <div><h3>Najbolja postava za GW${M.kolo}</h3><table>${zag}${M.postava.map(x=>red(x, ozn(x))).join("")}</table>
+        <h3>Klupa (ovim redom)</h3><table>${zag}${M.klupa.map(x=>red(x)).join("")}</table></div>
+      <div><h3>Najbolji 1 transfer</h3>${trans(M.jedan)}<h3>Najbolja 2 transfera</h3>${trans(M.dva)}
+        <p class="obj"><b>Dobitak</b> = koliko više bodova očekuješ kroz sljedećih 5 kola (bliža kola vrijede više), uz najbolju postavu i kapetana svako kolo.
+        <b>Neto</b> = dobitak minus hit. Ako je najbolji neto manji od otprilike 1,5, često se više isplati sačuvati transfer za sljedeće kolo.
+        Momčad je ona iz GW${M.kolo_tima}; transfere koje si već napravio za sljedeće kolo program ne vidi dok ne prođe deadline.</p></div>
+    </div></div>`;
+})();
+
 // ---------- backtest ----------
 function tablicaOcjena(redovi, metode, imena) {
   const pros = (m,k) => redovi.reduce((s,r)=>s+r[m][k],0)/redovi.length;
@@ -732,8 +975,17 @@ def main():
     bt = backtest(osnovno, utakmice, povijesti, prosle)
     uzivo = usporedba_uzivo(osnovno, povijesti)
 
+    moj = None
+    if MOJ_FPL_ID:
+        print("Računam tvoju momčad i transfere...")
+        try:
+            moj = moja_momcad(osnovno, povijesti, rezultati, kola)
+        except Exception as greska:   # da greška kod momčadi ne sruši cijelu stranicu
+            print(f"  Ne mogu izračunati momčad: {greska}")
+            moj = {"greska": str(greska)}
+
     spremi_csv(rezultati, kola, os.path.join(IZLAZNA_MAPA, "xp.csv"))
-    spremi_html(rezultati, kola, jacina, bt, uzivo, os.path.join(IZLAZNA_MAPA, "index.html"))
+    spremi_html(rezultati, kola, jacina, bt, uzivo, moj, os.path.join(IZLAZNA_MAPA, "index.html"))
 
     print(f"\nTop 15 za GW{kola[0]}-{kola[-1]}:")
     for r in rezultati[:15]:
